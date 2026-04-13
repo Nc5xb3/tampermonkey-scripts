@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nc Youtube Helper
 // @namespace    http://tampermonkey.net/
-// @version      2025-11-18a
+// @version      2026-04-13
 // @description  try to take over the world!
 // @author       Nc5xb3
 // @match        https://www.youtube.com/*
@@ -58,7 +58,7 @@
     const translatingMessages = new Set() // Track messages currently being translated to prevent duplicates
     let chatDivider = null
     let dividerBottomButton = null
-    let dividerAfterNodeId = null // Store the ID of the message node the divider should be after (null = bottom)
+    let dividerAfterNodeId = null // null = bottom-follow, '' = top, otherwise message ID anchor
     let isDragging = false
     let messageIdCounter = 0 // Counter for unique message IDs
     const applyStyles = function() {
@@ -392,31 +392,42 @@
         return node.getAttribute('yla-message-id');
     }
 
-    const findNearestMessageNode = function(targetY, chat) {
+    const getMessageNodes = function(chat) {
+        return Array.from(chat.querySelectorAll('yt-live-chat-text-message-renderer, yt-live-chat-paid-message-renderer'));
+    }
+
+    const findAnchorForY = function(targetY, chat) {
         if (!chat || !view.document) return null;
 
         const chatRect = chat.getBoundingClientRect();
-        const messages = Array.from(chat.querySelectorAll('yt-live-chat-text-message-renderer, yt-live-chat-paid-message-renderer'));
+        const messages = getMessageNodes(chat);
 
         if (messages.length === 0) return null;
 
-        let nearestNode = null;
-        let minDistance = Infinity;
+        let bestAnchor = null;
+        let bestDistance = Infinity;
 
-        messages.forEach(function(node) {
+        messages.forEach(function(node, index) {
             const nodeRect = node.getBoundingClientRect();
-            const nodeTop = nodeRect.top - chatRect.top;
             const nodeBottom = nodeRect.bottom - chatRect.top;
+            const distance = Math.abs(targetY - nodeBottom);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                bestAnchor = node;
+            }
 
-            // Check distance to bottom of message (we want divider after the message)
-            const distToBottom = Math.abs(targetY - nodeBottom);
-            if (distToBottom < minDistance) {
-                minDistance = distToBottom;
-                nearestNode = node;
+            // Allow snapping to "before first message" by selecting null when dragging near top.
+            if (index === 0) {
+                const nodeTop = nodeRect.top - chatRect.top;
+                const topDistance = Math.abs(targetY - Math.max(0, nodeTop - 6));
+                if (topDistance < bestDistance) {
+                    bestDistance = topDistance;
+                    bestAnchor = null;
+                }
             }
         });
 
-        return nearestNode;
+        return bestAnchor;
     }
 
     const updateMessageOpacity = function() {
@@ -455,25 +466,18 @@
         chatDivider = view.document.createElement('div');
         chatDivider.setAttribute('id', 'yla-chat-divider');
 
-        // Position divider at bottom initially - track the last message
-        const messages = Array.from(chat.querySelectorAll('yt-live-chat-text-message-renderer, yt-live-chat-paid-message-renderer'));
-        if (messages.length > 0) {
-            // Get the last message node and track it
-            const lastMessage = messages[messages.length - 1];
-            const nodeId = ensureMessageId(lastMessage);
-            dividerAfterNodeId = nodeId;
+        // Start anchored at current last message.
+        const initialMessages = getMessageNodes(chat);
+        if (initialMessages.length > 0) {
+            dividerAfterNodeId = ensureMessageId(initialMessages[initialMessages.length - 1]);
         } else {
-            // No messages, set to null (will position at bottom)
             dividerAfterNodeId = null;
         }
 
-        // Make chat container relative positioned if not already
-        const chatContainer = chat.parentElement;
-        if (chatContainer) {
-            const computedStyle = window.getComputedStyle(chatContainer);
-            if (computedStyle.position === 'static') {
-                chatContainer.style.position = 'relative';
-            }
+        // Make chat itself a containing block for absolute divider positioning.
+        const computedStyle = window.getComputedStyle(chat);
+        if (computedStyle.position === 'static') {
+            chat.style.position = 'relative';
         }
 
         chat.appendChild(chatDivider);
@@ -507,15 +511,9 @@
             const deltaY = e.clientY - startY;
             const newTop = startDividerTop + deltaY;
 
-            // Find nearest message node and snap to it
-            const nearestNode = findNearestMessageNode(newTop, chat);
-
-            if (nearestNode) {
-                const nodeId = ensureMessageId(nearestNode);
-                dividerAfterNodeId = nodeId;
-                // Update immediately during dragging for responsive feel
-                updateDividerPosition(true);
-            }
+            const nearestNode = findAnchorForY(newTop, chat);
+            dividerAfterNodeId = nearestNode ? ensureMessageId(nearestNode) : '';
+            updateDividerPosition(true);
         };
 
         const mouseUpHandler = function() {
@@ -560,6 +558,7 @@
     }
 
     let dividerUpdateTimeout = null;
+    let dividerRafId = 0;
     const updateDividerPosition = function(immediate = false) {
         if (!chatDivider) return;
 
@@ -567,8 +566,10 @@
             let chat = view.document.querySelector('#items.style-scope.yt-live-chat-item-list-renderer')
             if (!chat) return;
 
-            // Use requestAnimationFrame to ensure DOM is updated
-            requestAnimationFrame(function() {
+            if (dividerRafId) {
+                cancelAnimationFrame(dividerRafId);
+            }
+            dividerRafId = requestAnimationFrame(function() {
                 const chatRect = chat.getBoundingClientRect();
 
                 // Check if yla-message element exists
@@ -580,7 +581,7 @@
                 }
 
                 if (dividerAfterNodeId === null) {
-                    // Position at bottom - but make sure it's not after yla-message
+                    // No anchor available (usually empty chat).
                     const chatHeight = chat.scrollHeight || chatRect.height;
                     let bottomPosition = chatHeight - 10;
 
@@ -590,8 +591,16 @@
                     }
 
                     chatDivider.style.top = bottomPosition + 'px';
+                } else if (dividerAfterNodeId === '') {
+                    // Explicit top anchor (before first message).
+                    const messages = getMessageNodes(chat);
+                    if (messages.length > 0) {
+                        const firstRect = messages[0].getBoundingClientRect();
+                        chatDivider.style.top = Math.max(0, (firstRect.top - chatRect.top) - 6) + 'px';
+                    } else {
+                        chatDivider.style.top = '0px';
+                    }
                 } else {
-                    // Find the node we should be after
                     const targetNode = chat.querySelector('[yla-message-id="' + dividerAfterNodeId + '"]');
                     if (targetNode) {
                         const nodeRect = targetNode.getBoundingClientRect();
@@ -605,17 +614,21 @@
 
                         chatDivider.style.top = dividerTop + 'px';
                     } else {
-                        // Node not found, move to bottom
-                        dividerAfterNodeId = null;
-                        const chatHeight = chat.scrollHeight || chatRect.height;
-                        let bottomPosition = chatHeight - 10;
-
-                        // If yla-message exists and is near the bottom, position divider before it
-                        if (ylaMessageTop !== null && ylaMessageTop < bottomPosition) {
-                            bottomPosition = ylaMessageTop - 5;
+                        const fallbackMessages = getMessageNodes(chat);
+                        if (fallbackMessages.length > 0) {
+                            const lastMessage = fallbackMessages[fallbackMessages.length - 1];
+                            dividerAfterNodeId = ensureMessageId(lastMessage);
+                            const lastRect = lastMessage.getBoundingClientRect();
+                            chatDivider.style.top = (lastRect.bottom - chatRect.top) + 'px';
+                        } else {
+                            dividerAfterNodeId = null;
+                            const chatHeight = chat.scrollHeight || chatRect.height;
+                            let bottomPosition = chatHeight - 10;
+                            if (ylaMessageTop !== null && ylaMessageTop < bottomPosition) {
+                                bottomPosition = ylaMessageTop - 5;
+                            }
+                            chatDivider.style.top = bottomPosition + 'px';
                         }
-
-                        chatDivider.style.top = bottomPosition + 'px';
                     }
                 }
 
@@ -643,22 +656,7 @@
     }
 
     const moveDividerToTop = function() {
-        // Find the first message node and track it, so divider is at the top
-        let chat = view.document.querySelector('#items.style-scope.yt-live-chat-item-list-renderer')
-        if (chat) {
-            const messages = Array.from(chat.querySelectorAll('yt-live-chat-text-message-renderer, yt-live-chat-paid-message-renderer'));
-            if (messages.length > 0) {
-                // Get the first message node
-                const firstMessage = messages[0];
-                const nodeId = ensureMessageId(firstMessage);
-                dividerAfterNodeId = nodeId;
-            } else {
-                // No messages, set to null (will position at bottom)
-                dividerAfterNodeId = null;
-            }
-        } else {
-            dividerAfterNodeId = null;
-        }
+        dividerAfterNodeId = '';
         updateDividerPosition();
     }
 
@@ -686,17 +684,13 @@
     }
 
     const moveDividerToBottom = function() {
-        // Find the last message node and track it, so new messages appear below
+        // Anchor at current bottom message once.
         let chat = view.document.querySelector('#items.style-scope.yt-live-chat-item-list-renderer')
         if (chat) {
-            const messages = Array.from(chat.querySelectorAll('yt-live-chat-text-message-renderer, yt-live-chat-paid-message-renderer'));
+            const messages = getMessageNodes(chat);
             if (messages.length > 0) {
-                // Get the last message node
-                const lastMessage = messages[messages.length - 1];
-                const nodeId = ensureMessageId(lastMessage);
-                dividerAfterNodeId = nodeId;
+                dividerAfterNodeId = ensureMessageId(messages[messages.length - 1]);
             } else {
-                // No messages, set to null (will position at bottom)
                 dividerAfterNodeId = null;
             }
         } else {
@@ -743,14 +737,9 @@
                         // Check if divider still exists
                         checkAndRestoreDivider();
 
-                        // Only update position if divider is at bottom (tracking no specific node)
-                        // Otherwise, it should stay after the tracked node, so just update opacity
                         if (dividerAfterNodeId === null) {
-                            // At bottom, update position to stay at bottom
                             updateDividerPosition();
                         } else {
-                            // Tracking a specific node, just update opacity
-                            // Position will be maintained by updateDividerPosition when needed
                             updateMessageOpacity();
                         }
                     }, 10);
