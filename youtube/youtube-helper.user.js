@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nc Youtube Helper
 // @namespace    http://tampermonkey.net/
-// @version      2026-04-13
+// @version      2026-04-13a
 // @description  try to take over the world!
 // @author       Nc5xb3
 // @match        https://www.youtube.com/*
@@ -61,6 +61,10 @@
     let dividerAfterNodeId = null // null = bottom-follow, '' = top, otherwise message ID anchor
     let isDragging = false
     let messageIdCounter = 0 // Counter for unique message IDs
+    let compactChatOverlay = null
+    let compactChatList = null
+    let compactChatStickToBottom = true
+    let compactChatRefreshInterval = null
     const applyStyles = function() {
         // Style for custom menu
         GM_addStyle('#yla-custom-menu { font-family: "YouTube Noto", Roboto, Arial, Helvetica, sans-serif; font-size: 14px; }');
@@ -102,6 +106,578 @@
         GM_addStyle('#yla-divider-bottom-button { position: fixed; bottom: 10px; left: 10px; width: 12px; height: 12px; background: #3ea6ff; border-radius: 50%; cursor: pointer; z-index: 10001; opacity: 0.6; transition: all 0.2s; border: none; padding: 0; box-shadow: 0 2px 4px rgba(0,0,0,0.3); }')
         GM_addStyle('#yla-divider-bottom-button:hover { opacity: 1; transform: scale(1.2); box-shadow: 0 2px 8px rgba(62, 166, 255, 0.5); }')
         GM_addStyle('#yla-divider-bottom-button:active { transform: scale(1.1); }')
+
+        // Compact chat overlay styles
+        GM_addStyle('#yla-compact-chat-overlay { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(19, 19, 19, 0.96), rgba(15, 15, 15, 0.98)); z-index: 11000; display: flex; flex-direction: column; color: #fff; font-family: "YouTube Noto", Roboto, Arial, Helvetica, sans-serif; }')
+        GM_addStyle('#yla-compact-chat-header { display: flex; align-items: center; justify-content: space-between; padding: 16px 16px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }')
+        GM_addStyle('#yla-compact-chat-title { font-size: 15px; font-weight: 600; color: #f1f1f1; }')
+        GM_addStyle('#yla-compact-chat-close { width: 30px; height: 30px; border: none; border-radius: 50%; background: rgba(255, 255, 255, 0.1); color: #fff; font-size: 18px; line-height: 1; cursor: pointer; }')
+        GM_addStyle('#yla-compact-chat-close:hover { background: rgba(255, 255, 255, 0.2); }')
+        GM_addStyle('#yla-compact-chat-list { overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 10px; }')
+        GM_addStyle('.yla-compact-chat-user { background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 10px 12px; }')
+        GM_addStyle('.yla-compact-chat-user { transition: opacity 220ms ease, transform 220ms ease; will-change: transform, opacity; }')
+        GM_addStyle('.yla-compact-chat-user-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }')
+        GM_addStyle('.yla-compact-chat-author-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }')
+        GM_addStyle('.yla-compact-chat-avatar { width: 24px; height: 24px; border-radius: 50%; object-fit: cover; flex-shrink: 0; }')
+        GM_addStyle('.yla-compact-chat-author-meta { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }')
+        GM_addStyle('.yla-compact-chat-author { font-size: 13px; font-weight: 600; color: #f1f1f1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }')
+        GM_addStyle('.yla-compact-chat-author.owner-highlight { display: inline-block; padding: 2px 6px; border-radius: 10px; }')
+        GM_addStyle('.yla-compact-chat-badges { display: inline-flex; align-items: center; gap: 4px; }')
+        GM_addStyle('.yla-compact-chat-badge-chip { font-size: 10px; line-height: 1; padding: 3px 6px; border-radius: 999px; color: #fff; background: rgba(255,255,255,0.16); border: 1px solid rgba(255,255,255,0.2); white-space: nowrap; }')
+        GM_addStyle('.yla-compact-chat-badge-chip.owner { background: rgba(255, 97, 97, 0.2); border-color: rgba(255, 97, 97, 0.45); }')
+        GM_addStyle('.yla-compact-chat-badge-chip.moderator { background: rgba(93, 177, 255, 0.22); border-color: rgba(93, 177, 255, 0.45); }')
+        GM_addStyle('.yla-compact-chat-count { font-size: 11px; font-weight: 600; color: #d2e3fc; background: rgba(62, 166, 255, 0.2); border: 1px solid rgba(62, 166, 255, 0.4); border-radius: 999px; padding: 2px 8px; }')
+        GM_addStyle('.yla-compact-chat-time { font-size: 11px; color: #aaaaaa; flex-shrink: 0; }')
+        GM_addStyle('.yla-compact-chat-fresh { font-size: 11px; margin-right: 4px; vertical-align: middle; }')
+        GM_addStyle('.yla-compact-chat-message { font-size: 13px; color: #e6e6e6; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }')
+        GM_addStyle('.yla-compact-chat-message-row { margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(255, 255, 255, 0.08); }')
+        GM_addStyle('.yla-compact-chat-message-row:first-of-type { margin-top: 0; padding-top: 0; border-top: none; }')
+        GM_addStyle('.yla-compact-chat-message-row.is-faded { opacity: 0.6; }')
+        GM_addStyle('.yla-compact-chat-translation { margin-top: 5px; font-size: 12px; color: #bcd6ff; line-height: 1.4; white-space: pre-wrap; word-break: break-word; padding-left: 8px; border-left: 2px solid rgba(62, 166, 255, 0.5); }')
+        GM_addStyle('.yla-compact-chat-move-divider { height: 4px; margin: 8px 6px; border-radius: 999px; background: #d9d9d9; opacity: 1; pointer-events: none; box-shadow: 0 0 0 1px rgba(255,255,255,0.18), 0 0 8px rgba(220,220,220,0.35); }')
+        GM_addStyle('#yla-compact-chat-empty { margin: 24px 8px 0; text-align: center; color: #adadad; font-size: 13px; }')
+    }
+
+    const ensureMessageSeenAt = function(node) {
+        const existing = node.getAttribute('yla-seen-at');
+        if (existing) return Number(existing);
+        const now = Date.now();
+        node.setAttribute('yla-seen-at', String(now));
+        return now;
+    }
+
+    const getCompactChatOpacity = function(ageMs) {
+        if (ageMs >= 4 * 60 * 1000) return 0.2;
+        if (ageMs >= 3 * 60 * 1000) return 0.6;
+        if (ageMs >= 2 * 60 * 1000) return 0.8;
+        if (ageMs >= 1 * 60 * 1000) return 0.9;
+        return 1;
+    }
+
+    const parseCompactTimestamp = function(rawTimestamp) {
+        if (!rawTimestamp) return null;
+        const timestamp = rawTimestamp.trim();
+        if (!timestamp) return null;
+
+        const absoluteMatch = timestamp.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)$/i);
+        if (absoluteMatch) {
+            let hour = Number(absoluteMatch[1]);
+            const minute = Number(absoluteMatch[2]);
+            const second = absoluteMatch[3] ? Number(absoluteMatch[3]) : 0;
+            const ampm = absoluteMatch[4].toUpperCase();
+            if (ampm === 'PM' && hour < 12) hour += 12;
+            if (ampm === 'AM' && hour === 12) hour = 0;
+
+            const now = new Date();
+            const parsedDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, second);
+            return { mode: 'absolute', value: parsedDate.getTime() };
+        }
+
+        const relativeMatch = timestamp.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+        if (relativeMatch) {
+            const a = Number(relativeMatch[1]);
+            const b = Number(relativeMatch[2]);
+            const c = relativeMatch[3] ? Number(relativeMatch[3]) : null;
+            const totalSeconds = c === null ? (a * 60 + b) : (a * 3600 + b * 60 + c);
+            return { mode: 'relative', value: totalSeconds * 1000 };
+        }
+
+        return null;
+    }
+
+    const getCompactMessageAgeMs = function(parsedTimestamp, latestRelativeMs, fallbackSeenAtMs) {
+        if (parsedTimestamp) {
+            if (parsedTimestamp.mode === 'absolute') {
+                return Math.max(0, Date.now() - parsedTimestamp.value);
+            }
+            if (parsedTimestamp.mode === 'relative') {
+                return Math.max(0, latestRelativeMs - parsedTimestamp.value);
+            }
+        }
+        return Math.max(0, Date.now() - fallbackSeenAtMs);
+    }
+
+    const getCompactMessageTimeMs = function(parsedTimestamp, latestRelativeMs, fallbackSeenAtMs) {
+        if (parsedTimestamp) {
+            if (parsedTimestamp.mode === 'absolute') {
+                return parsedTimestamp.value;
+            }
+            if (parsedTimestamp.mode === 'relative') {
+                return parsedTimestamp.value;
+            }
+        }
+        return fallbackSeenAtMs;
+    }
+
+    const getLatestSequentialMessages = function(allMessages, bufferMs = 5000) {
+        if (!allMessages || allMessages.length === 0) return [];
+
+        const grouped = [allMessages[allMessages.length - 1]];
+        for (let i = allMessages.length - 2; i >= 0; i--) {
+            const newer = grouped[0];
+            const current = allMessages[i];
+            const gap = newer.messageTimeMs - current.messageTimeMs;
+            const isBackToBackInChat = (newer.chatIndex - current.chatIndex) === 1;
+            if (gap <= bufferMs || isBackToBackInChat) {
+                const hasInterruption = (newer.chatIndex - current.chatIndex) > 1;
+                grouped.unshift(Object.assign({}, current, { faded: hasInterruption }));
+            } else {
+                break;
+            }
+        }
+        return grouped;
+    }
+
+    const getCompactRole = function(authorNode, chatNode) {
+        const classText = ((authorNode && authorNode.className) || '') + ' ' + ((chatNode && chatNode.className) || '');
+        if (/owner/i.test(classText) || chatNode.getAttribute('author-type') === 'owner' || chatNode.hasAttribute('author-is-owner')) return 'owner';
+        if (/moderator|mod/i.test(classText) || chatNode.getAttribute('author-type') === 'moderator' || chatNode.hasAttribute('author-is-moderator')) return 'moderator';
+        return '';
+    }
+
+    const closeCompactChatOverlay = function() {
+        if (compactChatOverlay) {
+            compactChatOverlay.remove();
+            compactChatOverlay = null;
+            compactChatList = null;
+            compactChatStickToBottom = true;
+        }
+        if (dividerBottomButton && dividerEnabled) {
+            dividerBottomButton.style.display = 'block';
+        }
+        if (compactChatRefreshInterval) {
+            clearInterval(compactChatRefreshInterval);
+            compactChatRefreshInterval = null;
+        }
+    }
+
+    const isCompactChatAtBottom = function() {
+        if (!compactChatList) return true;
+        const threshold = 20;
+        return (compactChatList.scrollHeight - compactChatList.scrollTop - compactChatList.clientHeight) <= threshold;
+    }
+
+    const getCompactChatData = function() {
+        let chat = view.document.querySelector('#items.style-scope.yt-live-chat-item-list-renderer');
+        if (!chat) return [];
+
+        const messages = getMessageNodes(chat);
+        const normalized = [];
+        let latestRelativeMs = 0;
+
+        messages.forEach(function(node, index) {
+            const chatInfo = decipherChat(node);
+            const author = (chatInfo.author || '').trim();
+            let message = (chatInfo.message || '').trim();
+            const translationEl = node.querySelector('span.nc-tl');
+            const translationText = translationEl ? translationEl.textContent.trim() : '';
+            const seenAtMs = ensureMessageSeenAt(node);
+            const parsedTimestamp = parseCompactTimestamp(chatInfo.timestamp || '');
+            const authorEl = node.querySelector('span#author-name');
+            const avatarEl = node.querySelector('img#img');
+            const docWindow = view.document.defaultView || window;
+            const authorColor = authorEl ? docWindow.getComputedStyle(authorEl).color : '';
+            const authorBackgroundColor = authorEl ? docWindow.getComputedStyle(authorEl).backgroundColor : '';
+            const authorBorderRadius = authorEl ? docWindow.getComputedStyle(authorEl).borderRadius : '';
+            const authorClass = authorEl ? authorEl.className : '';
+            const role = getCompactRole(authorEl, node);
+            const badgeLabels = Array.from(node.querySelectorAll('yt-live-chat-author-badge-renderer'))
+                .map(function(badgeNode) {
+                    return badgeNode.getAttribute('aria-label') || badgeNode.getAttribute('title') || badgeNode.textContent.trim();
+                })
+                .filter(function(label) {
+                    return !!label;
+                });
+            const avatarSrc = avatarEl ? avatarEl.src : '';
+
+            const messageContainer = node.querySelector('span#message, div#message');
+            if (messageContainer) {
+                const messageClone = messageContainer.cloneNode(true);
+                messageClone.querySelectorAll('span.nc-tl').forEach(function(ncTlNode) {
+                    ncTlNode.remove();
+                });
+                message = messageClone.textContent.trim();
+            }
+
+            if (parsedTimestamp && parsedTimestamp.mode === 'relative' && parsedTimestamp.value > latestRelativeMs) {
+                latestRelativeMs = parsedTimestamp.value;
+            }
+
+            normalized.push({
+                node: node,
+                index: index,
+                author: author,
+                message: message,
+                translationText: translationText,
+                seenAtMs: seenAtMs,
+                timestamp: chatInfo.timestamp || '',
+                parsedTimestamp: parsedTimestamp,
+                authorColor: authorColor,
+                authorBackgroundColor: authorBackgroundColor,
+                authorBorderRadius: authorBorderRadius,
+                authorClass: authorClass,
+                role: role,
+                badgeLabels: badgeLabels,
+                avatarSrc: avatarSrc
+            });
+        });
+
+        const userMap = new Map();
+        normalized.forEach(function(item) {
+            const author = item.author;
+            const message = item.message;
+
+            if (!author || !message) return;
+
+            let entry = userMap.get(author);
+            if (!entry) {
+                entry = {
+                    author: author,
+                    messageCount: 0,
+                    latestMessage: '',
+                    latestTranslation: '',
+                    latestTimestamp: '',
+                    latestIndex: -1,
+                    latestSeenAtMs: 0,
+                    latestAgeMs: Number.MAX_SAFE_INTEGER,
+                    allMessages: [],
+                    streakMessages: [],
+                    authorColor: '',
+                    authorBackgroundColor: '',
+                    authorBorderRadius: '',
+                    authorClass: '',
+                    role: '',
+                    badgeLabels: [],
+                    avatarSrc: ''
+                };
+                userMap.set(author, entry);
+            }
+
+            entry.messageCount += 1;
+            const messageData = {
+                message: message,
+                translation: item.translationText,
+                seenAtMs: item.seenAtMs,
+                messageTimeMs: getCompactMessageTimeMs(item.parsedTimestamp, latestRelativeMs, item.seenAtMs),
+                chatIndex: item.index
+            };
+            entry.allMessages.push(messageData);
+
+            if (item.index >= entry.latestIndex) {
+                entry.latestMessage = message;
+                entry.latestTranslation = item.translationText;
+                entry.latestTimestamp = item.timestamp || '';
+                entry.latestIndex = item.index;
+                entry.latestSeenAtMs = item.seenAtMs;
+                entry.latestAgeMs = getCompactMessageAgeMs(item.parsedTimestamp, latestRelativeMs, item.seenAtMs);
+                entry.authorColor = item.authorColor || '';
+                entry.authorBackgroundColor = item.authorBackgroundColor || '';
+                entry.authorBorderRadius = item.authorBorderRadius || '';
+                entry.authorClass = item.authorClass || '';
+                entry.role = item.role;
+                entry.badgeLabels = item.badgeLabels;
+                entry.avatarSrc = item.avatarSrc || '';
+            }
+        });
+
+        userMap.forEach(function(entry) {
+            entry.streakMessages = getLatestSequentialMessages(entry.allMessages, 5000);
+        });
+
+        return Array.from(userMap.values())
+            .sort(function(a, b) {
+                if (b.messageCount !== a.messageCount) {
+                    return b.messageCount - a.messageCount;
+                }
+                return b.latestIndex - a.latestIndex;
+            }).sort(function(a, b) {
+            return a.latestIndex - b.latestIndex;
+        });
+    }
+
+    const renderCompactChatRows = function() {
+        if (!compactChatList) return;
+
+        const shouldStick = compactChatStickToBottom || isCompactChatAtBottom();
+        const rows = getCompactChatData();
+        const existingCards = new Map();
+        const previousTopMap = new Map();
+        const previousOrder = [];
+        const persistentDividerIndices = [];
+        let cardsSeenBeforeDivider = 0;
+        Array.from(compactChatList.children).forEach(function(childNode) {
+            if (childNode.classList && childNode.classList.contains('yla-compact-chat-user')) {
+                cardsSeenBeforeDivider += 1;
+                return;
+            }
+            if (childNode.classList && childNode.classList.contains('yla-compact-chat-move-divider')) {
+                persistentDividerIndices.push(cardsSeenBeforeDivider);
+            }
+        });
+        compactChatList.querySelectorAll('.yla-compact-chat-move-divider').forEach(function(dividerNode) {
+            dividerNode.remove();
+        });
+        compactChatList.querySelectorAll('.yla-compact-chat-user[data-author]').forEach(function(cardNode) {
+            const key = cardNode.getAttribute('data-author');
+            existingCards.set(key, cardNode);
+            previousTopMap.set(key, cardNode.offsetTop);
+            previousOrder.push(key);
+        });
+
+        if (rows.length === 0) {
+            while (compactChatList.firstChild) {
+                compactChatList.removeChild(compactChatList.firstChild);
+            }
+            const empty = view.document.createElement('div');
+            empty.setAttribute('id', 'yla-compact-chat-empty');
+            empty.textContent = 'No chat messages available yet.';
+            compactChatList.appendChild(empty);
+            return;
+        }
+
+        const existingEmpty = compactChatList.querySelector('#yla-compact-chat-empty');
+        if (existingEmpty) {
+            existingEmpty.remove();
+        }
+
+        const seenAuthors = new Set();
+        const renderedCards = new Map();
+        const newIndexMap = new Map();
+        rows.forEach(function(row) {
+            const rowKey = row.author;
+            seenAuthors.add(rowKey);
+            newIndexMap.set(rowKey, newIndexMap.size);
+
+            let userCard = existingCards.get(rowKey);
+            if (!userCard) {
+                userCard = view.document.createElement('div');
+                userCard.className = 'yla-compact-chat-user';
+                userCard.setAttribute('data-author', rowKey);
+            }
+            userCard.style.opacity = String(getCompactChatOpacity(row.latestAgeMs));
+            while (userCard.firstChild) {
+                userCard.removeChild(userCard.firstChild);
+            }
+
+            const userHeader = view.document.createElement('div');
+            userHeader.className = 'yla-compact-chat-user-header';
+
+            const authorWrap = view.document.createElement('div');
+            authorWrap.className = 'yla-compact-chat-author-wrap';
+
+            if (row.avatarSrc) {
+                const avatar = view.document.createElement('img');
+                avatar.className = 'yla-compact-chat-avatar';
+                avatar.src = row.avatarSrc;
+                avatar.alt = '';
+                authorWrap.appendChild(avatar);
+            }
+
+            const authorMeta = view.document.createElement('div');
+            authorMeta.className = 'yla-compact-chat-author-meta';
+
+            const author = view.document.createElement('div');
+            author.className = 'yla-compact-chat-author';
+            if (row.authorClass) {
+                author.className += ' ' + row.authorClass;
+            }
+            if (row.role === 'owner') {
+                author.className += ' owner-highlight';
+                author.style.backgroundColor = row.authorBackgroundColor && row.authorBackgroundColor !== 'rgba(0, 0, 0, 0)' ? row.authorBackgroundColor : '#ffd600';
+                author.style.borderRadius = row.authorBorderRadius && row.authorBorderRadius !== '0px' ? row.authorBorderRadius : '10px';
+            }
+            if (row.authorColor) {
+                author.style.color = row.authorColor;
+            } else if (row.role === 'owner') {
+                author.style.color = '#121212';
+            } else if (row.role === 'moderator') {
+                author.style.color = '#5db1ff';
+            }
+            author.textContent = row.author;
+
+            authorMeta.appendChild(author);
+
+            if (row.badgeLabels && row.badgeLabels.length > 0) {
+                const badges = view.document.createElement('div');
+                badges.className = 'yla-compact-chat-badges';
+                row.badgeLabels.forEach(function(label) {
+                    const chip = view.document.createElement('span');
+                    chip.className = 'yla-compact-chat-badge-chip';
+                    if (/owner/i.test(label)) chip.className += ' owner';
+                    if (/moderator|mod/i.test(label)) chip.className += ' moderator';
+                    chip.textContent = label;
+                    badges.appendChild(chip);
+                });
+                authorMeta.appendChild(badges);
+            }
+
+            const count = view.document.createElement('div');
+            count.className = 'yla-compact-chat-count';
+            count.textContent = row.messageCount + ' msg';
+
+            authorWrap.appendChild(authorMeta);
+            authorWrap.appendChild(count);
+
+            const time = view.document.createElement('div');
+            time.className = 'yla-compact-chat-time';
+            if (row.latestAgeMs <= 5000) {
+                const freshIcon = view.document.createElement('span');
+                freshIcon.className = 'yla-compact-chat-fresh';
+                freshIcon.textContent = '🔥';
+                time.appendChild(freshIcon);
+            }
+            const timeText = view.document.createElement('span');
+            timeText.textContent = row.latestTimestamp ? row.latestTimestamp : 'just now';
+            time.appendChild(timeText);
+
+            userHeader.appendChild(authorWrap);
+            userHeader.appendChild(time);
+
+            userCard.appendChild(userHeader);
+            const messagesToShow = (row.streakMessages && row.streakMessages.length > 0) ? row.streakMessages : [{
+                message: row.latestMessage,
+                translation: row.latestTranslation
+            }];
+
+            messagesToShow.forEach(function(item) {
+                const messageRow = view.document.createElement('div');
+                messageRow.className = 'yla-compact-chat-message-row';
+                if (item.faded) {
+                    messageRow.className += ' is-faded';
+                }
+
+                const message = view.document.createElement('div');
+                message.className = 'yla-compact-chat-message';
+                message.textContent = item.message;
+                messageRow.appendChild(message);
+
+                if (translate && item.translation) {
+                    const translation = view.document.createElement('div');
+                    translation.className = 'yla-compact-chat-translation';
+                    translation.textContent = item.translation;
+                    messageRow.appendChild(translation);
+                }
+
+                userCard.appendChild(messageRow);
+            });
+            compactChatList.appendChild(userCard);
+            renderedCards.set(rowKey, userCard);
+        });
+
+        existingCards.forEach(function(cardNode, key) {
+            if (!seenAuthors.has(key)) {
+                cardNode.remove();
+            }
+        });
+
+        const movedDividerIndices = [];
+        previousOrder.forEach(function(authorKey, oldIndex) {
+            const newIndex = newIndexMap.get(authorKey);
+            if (newIndex !== undefined && newIndex > oldIndex) {
+                movedDividerIndices.push(oldIndex);
+            }
+        });
+        movedDividerIndices.sort(function(a, b) { return a - b; });
+
+        // Keep old dividers, add new ones, then remove top dividers and collapse adjacent positions.
+        const allDividerIndices = persistentDividerIndices.concat(movedDividerIndices);
+        const normalizedDividerIndices = [];
+        allDividerIndices.sort(function(a, b) { return a - b; });
+        allDividerIndices.forEach(function(index) {
+            if (index <= 0) return;
+            const prev = normalizedDividerIndices[normalizedDividerIndices.length - 1];
+            if (prev === undefined || index > prev + 1) {
+                normalizedDividerIndices.push(index);
+            }
+        });
+
+        if (normalizedDividerIndices.length > 0) {
+            const cardNodes = Array.from(compactChatList.querySelectorAll('.yla-compact-chat-user[data-author]'));
+            normalizedDividerIndices.forEach(function(targetIndex) {
+                const divider = view.document.createElement('div');
+                divider.className = 'yla-compact-chat-move-divider';
+                const anchorNode = cardNodes[targetIndex] || null;
+                compactChatList.insertBefore(divider, anchorNode);
+            });
+        }
+
+        // FLIP animation for reordered cards.
+        rows.forEach(function(row) {
+            const key = row.author;
+            const cardNode = renderedCards.get(key);
+            if (!cardNode) return;
+            const previousTop = previousTopMap.get(key);
+            if (previousTop === undefined) return;
+            const deltaY = previousTop - cardNode.offsetTop;
+            if (deltaY === 0) return;
+            cardNode.style.transition = 'none';
+            cardNode.style.transform = 'translateY(' + deltaY + 'px)';
+            requestAnimationFrame(function() {
+                cardNode.style.transition = 'opacity 220ms ease, transform 220ms ease';
+                cardNode.style.transform = 'translateY(0)';
+            });
+        });
+
+        if (shouldStick) {
+            compactChatList.scrollTop = compactChatList.scrollHeight;
+            compactChatStickToBottom = true;
+        }
+    }
+
+    const showCompactChatOverlay = function() {
+        closeCompactChatOverlay();
+
+        let chatContainer = view.document.querySelector('yt-live-chat-item-list-renderer');
+        if (!chatContainer) {
+            showAlert('Chat container not found.', 'Compact Chat');
+            return;
+        }
+
+        const overlay = view.document.createElement('div');
+        overlay.setAttribute('id', 'yla-compact-chat-overlay');
+
+        const header = view.document.createElement('div');
+        header.setAttribute('id', 'yla-compact-chat-header');
+
+        const title = view.document.createElement('div');
+        title.setAttribute('id', 'yla-compact-chat-title');
+        title.textContent = 'Compact Chat';
+
+        const closeButton = view.document.createElement('button');
+        closeButton.setAttribute('id', 'yla-compact-chat-close');
+        closeButton.textContent = '×';
+        closeButton.addEventListener('click', function() {
+            closeCompactChatOverlay();
+        });
+
+        header.appendChild(title);
+        header.appendChild(closeButton);
+        overlay.appendChild(header);
+
+        compactChatList = view.document.createElement('div');
+        compactChatList.setAttribute('id', 'yla-compact-chat-list');
+        compactChatStickToBottom = true;
+        compactChatList.addEventListener('scroll', function() {
+            compactChatStickToBottom = isCompactChatAtBottom();
+        });
+        overlay.appendChild(compactChatList);
+        chatContainer.style.position = 'relative';
+        chatContainer.appendChild(overlay);
+        compactChatOverlay = overlay;
+        if (dividerBottomButton) {
+            dividerBottomButton.style.display = 'none';
+        }
+        renderCompactChatRows();
+        // Force initial open state to bottom after first paint.
+        setTimeout(function() {
+            if (!compactChatList) return;
+            compactChatList.scrollTop = compactChatList.scrollHeight;
+            compactChatStickToBottom = true;
+        }, 0);
+        compactChatRefreshInterval = setInterval(function() {
+            if (!compactChatOverlay) return;
+            renderCompactChatRows();
+        }, 5000);
     }
 
     const playSound = function(freq = 200, dur = 200, type = 'sine') {
@@ -744,6 +1320,10 @@
                         }
                     }, 10);
                 }
+
+                if (compactChatOverlay) {
+                    renderCompactChatRows();
+                }
             });
         }
     };
@@ -993,6 +1573,22 @@
         let separator2 = view.document.createElement('div')
         separator2.style.cssText = 'height: 1px; background-color: #3f3f3f; margin: 4px 0;'
 
+        // Create "Compact Chat" menu item
+        let compactChatItem = view.document.createElement('div')
+        compactChatItem.setAttribute('id', 'yla-menu-compact-chat')
+        compactChatItem.style.cssText = 'padding: 12px 16px; cursor: pointer; color: #fff;'
+        compactChatItem.textContent = 'Compact Chat'
+        compactChatItem.addEventListener('click', function() {
+            showCompactChatOverlay();
+            hideMenu();
+        })
+        compactChatItem.addEventListener('mouseenter', function() {
+            this.style.backgroundColor = '#3f3f3f'
+        })
+        compactChatItem.addEventListener('mouseleave', function() {
+            this.style.backgroundColor = 'transparent'
+        })
+
         // Create "Clear Seen Data" menu item
         let clearSeenItem = view.document.createElement('div')
         clearSeenItem.setAttribute('id', 'yla-menu-clear-seen')
@@ -1040,6 +1636,7 @@
         customMenu.appendChild(separator)
         customMenu.appendChild(moveDividerItem)
         customMenu.appendChild(separator2)
+        customMenu.appendChild(compactChatItem)
         customMenu.appendChild(clearSeenItem)
         customMenu.appendChild(showNamesItem)
         view.document.body.appendChild(customMenu)
