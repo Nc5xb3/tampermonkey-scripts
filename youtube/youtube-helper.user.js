@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         Nc Youtube Helper
 // @namespace    http://tampermonkey.net/
-// @version      2026-04-13a
+// @version      2027-01-01g
 // @description  try to take over the world!
 // @author       Nc5xb3
 // @match        https://www.youtube.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=youtube.com
-// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
@@ -15,7 +15,150 @@
 (function() {
     'use strict';
 
-    const gtsUrl = 'https://script.google.com/macros/s/AKfycbwu1fQ7xNENwU2sa9aTWPSX4gNo6haowdMhzTQhX3eZ8c8Od5KMDe2ddQKH_cjQ3hyS/exec?source=ja&target=en&text=';
+    // Some browsers (e.g. Brave) have no Translator API, but can translate whole pages. So one small window collects
+    // messages from every live chat, the user translates that window, and the results are sent back.
+    const BRIDGE_PATH = '/yla/translator' // Doesn't exist on youtube, which gives a tiny page on the same origin
+    const BRIDGE_CHANNEL = 'yla-translator'
+
+    if (location.pathname === BRIDGE_PATH) {
+        if (window.top === window.self) runTranslatorWindow()
+        return
+    }
+
+    function runTranslatorWindow() {
+        const SENTINEL = 'これは翻訳の確認用の文章です。'
+        const SETTLE_MS = 400 // Wait for the text to stop changing before reading it
+        const GIVE_UP_MS = 20000
+        const ROLLCALL_MS = 1500
+        const channel = new BroadcastChannel(BRIDGE_CHANNEL)
+        const items = new Map() // original text -> { el, settleTimer, giveUpTimer }
+        let active = false
+        let translatedCount = 0
+
+        // Brave's translator ignores a batch of page changes if any changed element has a class containing
+        // "translate", so never edit a "notranslate" element here or new messages won't be noticed
+        const create = function(tag, text, translatable) {
+            const el = document.createElement(tag)
+            el.textContent = text
+            el.setAttribute('translate', translatable ? 'yes' : 'no')
+            if (!translatable) el.className = 'notranslate'
+            return el
+        }
+
+        document.title = 'YLA Translator'
+        document.documentElement.lang = 'ja' // Helps the browser offer Japanese as the source language
+        GM_addStyle('html, body { background: #181818; color: #eee; font: 14px/1.5 Roboto, Arial, sans-serif; margin: 0; } body { padding: 12px; } #yla-tl-status { font-weight: bold; } #yla-tl-status::before { content: attr(data-status); } .yla-tl-item { color: #aad; }')
+
+        const status = document.createElement('div') // Text is drawn by CSS so it's never translated
+        status.id = 'yla-tl-status'
+        const help = create('div', 'Right-click here and choose "Translate to English". Then keep this window visible: the browser stops translating when it is minimised or covered. It serves every open live chat.', false)
+        const sentinel = create('p', SENTINEL, true)
+        const list = create('div', '', true)
+        document.body.replaceChildren(status, help, sentinel, list)
+
+        const sendStatus = function() {
+            // Browsers only translate text that is really drawn, so a covered or minimised window can't be used
+            channel.postMessage({ type: 'status', active: active && !document.hidden, hidden: document.hidden })
+        }
+
+        const render = function() {
+            status.dataset.status = active
+                ? 'Translating (' + translatedCount + ' done, ' + items.size + ' waiting)'
+                : 'Waiting for you to translate this window'
+        }
+
+        const finish = function(text, translation) {
+            const item = items.get(text)
+            clearTimeout(item.settleTimer)
+            clearTimeout(item.giveUpTimer)
+            item.el.remove()
+            items.delete(text)
+            if (translation) translatedCount++
+            channel.postMessage({ type: 'result', text: text, translation: translation })
+            render()
+        }
+
+        // Close this window unless a live chat that still has translations on answers with a ping
+        let rollcallTimer = null
+        const closeIfUnused = function() {
+            clearTimeout(rollcallTimer)
+            rollcallTimer = setTimeout(function() { unsafeWindow.close() }, ROLLCALL_MS)
+            channel.postMessage({ type: 'rollcall' })
+        }
+
+        const giveUpLater = function(text) {
+            return setTimeout(function() {
+                if (document.hidden) {
+                    items.get(text).giveUpTimer = giveUpLater(text) // It will be translated once visible again
+                } else {
+                    finish(text, '')
+                }
+            }, GIVE_UP_MS)
+        }
+
+        const checkItems = function() {
+            items.forEach(function(item, text) {
+                const current = item.el.textContent.trim()
+                if (current === item.lastText) return
+                item.lastText = current
+                clearTimeout(item.settleTimer)
+                if (current && current !== text.trim()) {
+                    item.settleTimer = setTimeout(function() { finish(text, current) }, SETTLE_MS)
+                }
+            })
+        }
+
+        // The browser translates by editing the page, so the edits are what tells us about translations
+        new MutationObserver(function() {
+            const nowActive = sentinel.textContent.trim() !== SENTINEL
+            if (nowActive !== active) {
+                active = nowActive
+                sendStatus()
+                render()
+            }
+            checkItems()
+        }).observe(document.body, { childList: true, characterData: true, subtree: true })
+
+        channel.addEventListener('message', function(ev) {
+            const data = ev.data
+            if (data.type === 'ping') {
+                clearTimeout(rollcallTimer)
+                sendStatus()
+            } else if (data.type === 'leave') {
+                closeIfUnused()
+            } else if (data.type === 'translate' && !items.has(data.text)) {
+                const el = create('p', data.text, true)
+                el.classList.add('yla-tl-item')
+                items.set(data.text, {
+                    el: el,
+                    lastText: data.text.trim(),
+                    settleTimer: null,
+                    giveUpTimer: giveUpLater(data.text)
+                })
+                list.prepend(el) // Newest on top so it stays on screen, browsers may skip off-screen text
+                render()
+            }
+        })
+
+        document.addEventListener('visibilitychange', function() {
+            if (!document.hidden) {
+                // Restart the timers, the browser is only starting to translate these now
+                items.forEach(function(item, text) {
+                    clearTimeout(item.giveUpTimer)
+                    item.giveUpTimer = giveUpLater(text)
+                })
+            }
+            sendStatus()
+        })
+
+        window.addEventListener('pagehide', function() {
+            channel.postMessage({ type: 'closed' })
+        })
+
+        render()
+        sendStatus()
+        closeIfUnused() // In case translations were turned off again while this was still loading
+    }
 
     let running = false
     let translate = false
@@ -56,6 +199,204 @@
     let translationCheckInterval = null
     let scrollHandlers = [] // Store scroll handlers for cleanup
     const translatingMessages = new Set() // Track messages currently being translated to prevent duplicates
+    const failedMessages = new Set() // Track messages that failed to translate so they aren't retried every second
+
+    // Built-in browser translator (runs on the device, no server or quota involved)
+    // https://developer.chrome.com/docs/ai/translator-api
+    let translator = null
+    let translatorLoading = false
+    let translatorStatus = '' // Shown in the menu instead of ON/OFF while loading or on failure
+    let translateQueue = Promise.resolve()
+
+    const getTranslatorApi = function() {
+        // The userscript sandbox may not expose Translator, so also look at the real page window
+        const api = typeof Translator !== 'undefined' ? Translator : unsafeWindow.Translator
+        return api && typeof api.create === 'function' ? api : null
+    }
+
+    const updateTranslateStatus = function() {
+        const statusEl = customMenu && customMenu.querySelector('#yla-translate-status')
+        if (statusEl) {
+            statusEl.textContent = translatorStatus || (translate ? 'ON' : 'OFF')
+        }
+    }
+
+    // Chat side of the translator window (see runTranslatorWindow)
+    let bridge = null
+
+    const createBridge = function() {
+        const channel = new BroadcastChannel(BRIDGE_CHANNEL)
+        const pending = new Map() // original text -> { resolve, reject }[]
+        const cache = new Map() // original text -> translation
+        let windowAlive = false
+        let windowHidden = false
+        let unansweredPings = 0
+        let pingInterval = null
+
+        const api = {
+            parallel: true, // The window translates everything it shows at once, so don't queue messages
+            translate: function(text) {
+                if (cache.has(text)) return Promise.resolve(cache.get(text))
+                return new Promise(function(resolve, reject) {
+                    if (pending.has(text)) {
+                        pending.get(text).push({ resolve, reject })
+                        return
+                    }
+                    pending.set(text, [{ resolve, reject }])
+                    channel.postMessage({ type: 'translate', text: text })
+                })
+            }
+        }
+
+        const setActive = function(active, hidden) {
+            translator = active ? api : null
+            translatorStatus = active ? '' : (hidden ? 'Window is hidden' : 'Translate the window')
+            windowHidden = Boolean(hidden)
+            if (!active) {
+                // Empty result removes the placeholder, the message is picked up again once active
+                pending.forEach(function(waiting) {
+                    waiting.forEach(function(w) { w.resolve('') })
+                })
+                pending.clear()
+            }
+        }
+
+        const stop = function() {
+            clearInterval(pingInterval)
+            pingInterval = null
+        }
+
+        const refresh = function() {
+            updateTranslateStatus()
+            updateButtonIndicator()
+            checkAndTranslateVisibleMessages()
+        }
+
+        const onClosed = function() {
+            windowAlive = false
+            stop()
+            setActive(false)
+            translatorStatus = translate ? 'Window closed' : ''
+            translate = false
+            refresh()
+        }
+
+        const ping = function() {
+            if (!translate) return stop()
+            if (windowAlive && unansweredPings >= 3) return onClosed()
+            unansweredPings++
+            channel.postMessage({ type: 'ping' })
+        }
+
+        channel.addEventListener('message', function(ev) {
+            const data = ev.data
+            if (data.type === 'status') {
+                windowAlive = true
+                unansweredPings = 0
+                if (translate && ((translator === api) !== data.active || windowHidden !== data.hidden)) {
+                    setActive(data.active, data.hidden)
+                    refresh()
+                }
+            } else if (data.type === 'result') {
+                const waiting = pending.get(data.text)
+                if (data.translation) {
+                    if (cache.size >= 500) cache.delete(cache.keys().next().value)
+                    cache.set(data.text, data.translation)
+                }
+                if (waiting) {
+                    pending.delete(data.text)
+                    waiting.forEach(function(w) {
+                        data.translation ? w.resolve(data.translation) : w.reject(new Error('No translation from the window'))
+                    })
+                }
+            } else if (data.type === 'rollcall') {
+                if (translate) channel.postMessage({ type: 'ping' })
+            } else if (data.type === 'closed' && windowAlive) {
+                onClosed()
+            }
+        })
+
+        window.addEventListener('pagehide', function() {
+            disableTranslation()
+        })
+
+        return {
+            // The window closes itself once no live chat is using it
+            leave: function() {
+                stop()
+                setActive(false)
+                translatorStatus = ''
+                channel.postMessage({ type: 'leave' })
+            },
+            // Reuses a window opened by any other live chat, otherwise opens one (needs a click)
+            start: function() {
+                windowAlive = false
+                unansweredPings = 0
+                setActive(false)
+                stop()
+                ping()
+                pingInterval = setInterval(ping, 3000)
+                setTimeout(function() {
+                    if (windowAlive || !translate) return
+                    const opened = window.open(BRIDGE_PATH, 'yla-translator', 'popup,width=420,height=480')
+                    if (!opened) {
+                        stop()
+                        translate = false
+                        translatorStatus = 'Popup blocked'
+                        refresh()
+                    }
+                }, 300)
+            }
+        }
+    }
+
+    const disableTranslation = function() {
+        translate = false
+        if (!translatorLoading) translatorStatus = ''
+        if (bridge) bridge.leave()
+    }
+
+    // Must be called directly from a click, the browser requires one to download the language pack
+    const enableTranslation = function() {
+        const api = getTranslatorApi()
+        if (!api) {
+            logger('No Translator API in this browser, using the translator window')
+            translate = true
+            failedMessages.clear()
+            bridge = bridge || createBridge()
+            bridge.start()
+            return
+        }
+
+        translate = true
+        failedMessages.clear()
+        if (translator || translatorLoading) return
+
+        translatorLoading = true
+        translatorStatus = 'Loading...'
+        api.create({
+            sourceLanguage: 'ja',
+            targetLanguage: 'en',
+            monitor(m) {
+                m.addEventListener('downloadprogress', function(e) {
+                    translatorStatus = 'Downloading ' + Math.round(e.loaded * 100) + '%'
+                    updateTranslateStatus()
+                })
+            }
+        }).then(function(created) {
+            translator = created
+            translatorStatus = ''
+        }).catch(function(error) {
+            translate = false
+            translatorStatus = 'Failed'
+            loggerObj('Failed to create translator', error)
+        }).finally(function() {
+            translatorLoading = false
+            updateTranslateStatus()
+            updateButtonIndicator()
+            checkAndTranslateVisibleMessages()
+        })
+    }
     let chatDivider = null
     let dividerBottomButton = null
     let dividerAfterNodeId = null // null = bottom-follow, '' = top, otherwise message ID anchor
@@ -84,6 +425,9 @@
         GM_addStyle('#yla-modal-button.secondary:hover { background: #4a4a4a; }')
 
         // Style for active YLA button indicator
+        // Copy of youtube's text button style, their class names change too often to rely on
+        GM_addStyle('#yla-menu-button button { position: relative; box-sizing: border-box; height: 40px; margin: 0; padding: 0 16px; border: none; border-radius: 20px; background: none; color: var(--yt-spec-text-primary, var(--yt-live-chat-primary-text-color, #f1f1f1)); font-family: Roboto, Arial, sans-serif; font-size: 14px; font-weight: 500; line-height: 40px; white-space: nowrap; cursor: pointer; }');
+        GM_addStyle('#yla-menu-button button:hover { background-color: var(--yt-spec-badge-chip-background, rgba(128, 128, 128, 0.2)); }');
         GM_addStyle('yt-button-shape#yla-menu-button.yla-active button { background-color: rgba(62, 166, 255, 0.2) !important; position: relative; }');
         GM_addStyle('yt-button-shape#yla-menu-button.yla-active button::after { content: ""; position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; background-color: #3ea6ff; border-radius: 50%; z-index: 1; }');
 
@@ -885,14 +1229,14 @@
 
             const author = obj.author
             const message = obj.message
-            if (translate && containsJapanese(message) && !obj.node.querySelector('span.nc-tl')) {
+            if (translate && translator && containsJapanese(message) && !obj.node.querySelector('span.nc-tl')) {
                 // Only translate if the chat message is currently visible in the viewport
                 if (isElementInViewport(obj.node)) {
                     // Create a unique key for this message to prevent duplicate requests
                     const messageKey = obj.node.getAttribute('id') || (obj.timestamp + '|' + obj.author + '|' + message.substring(0, 50));
 
-                    // Skip if already translating this message
-                    if (translatingMessages.has(messageKey)) {
+                    // Skip if already translating this message, or it failed before
+                    if (translatingMessages.has(messageKey) || failedMessages.has(messageKey)) {
                         return;
                     }
 
@@ -914,38 +1258,35 @@
                     // Mark as translating
                     translatingMessages.add(messageKey);
 
-                    GM_xmlhttpRequest({
-                        method: 'GET',
-                        url: gtsUrl + encodeURIComponent(message),
-                        onload: function (res) {
-                            // Remove from translating set
-                            translatingMessages.delete(messageKey);
-
-                            // Verify the placeholder is still in the correct message element
-                            // and that it's still the same placeholder we created
-                            if (placeholderRef && placeholderRef.parentElement === messageElRef &&
-                                placeholderRef.textContent === '...' && res.status === 200 && translate) {
-                                // Check again if element is still in viewport before updating translation
-                                if (isElementInViewport(messageNodeRef)) {
-                                    var translation = res.responseText.replace(/\n/g, '<br>');
-                                    placeholderRef.textContent = translation
-                                } else {
-                                    // Element scrolled out of view, remove placeholder
-                                    placeholderRef.remove()
-                                }
+                    // Translate one at a time, skipping messages that scrolled away while queued
+                    const translateMessage = async function() {
+                        let translation = ''
+                        try {
+                            if (translate && translator && isElementInViewport(messageNodeRef)) {
+                                translation = await translator.translate(message)
                             }
-                        },
-                        onerror: function() {
-                            // Remove from translating set
-                            translatingMessages.delete(messageKey);
+                        } catch (error) {
+                            failedMessages.add(messageKey);
+                            loggerObj('Failed to translate message', error)
+                        }
 
-                            // Remove placeholder on error - verify it's still in the right place
-                            if (placeholderRef && placeholderRef.parentElement === messageElRef &&
-                                placeholderRef.textContent === '...') {
+                        translatingMessages.delete(messageKey);
+
+                        // Verify the placeholder is still the one we created, in the correct message element
+                        if (placeholderRef.parentElement === messageElRef && placeholderRef.textContent === '...') {
+                            if (translation && translate && isElementInViewport(messageNodeRef)) {
+                                placeholderRef.textContent = translation
+                            } else {
+                                // Failed, turned off or scrolled out of view, remove placeholder
                                 placeholderRef.remove()
                             }
                         }
-                    });
+                    };
+                    if (translator.parallel) {
+                        translateMessage();
+                    } else {
+                        translateQueue = translateQueue.then(translateMessage);
+                    }
                 }
             }
 
@@ -1343,7 +1684,7 @@
         if (hasAnyOn) {
             // Turn all off
             running = false;
-            translate = false;
+            disableTranslation();
             dividerEnabled = false;
             
             // Hide divider and button
@@ -1361,7 +1702,7 @@
         } else {
             // Turn all on
             running = true;
-            translate = true;
+            enableTranslation();
             dividerEnabled = true;
             
             // Show/create divider
@@ -1393,9 +1734,7 @@
             if (customMenu.querySelector('#yla-seen-status')) {
                 customMenu.querySelector('#yla-seen-status').textContent = running ? 'ON' : 'OFF';
             }
-            if (customMenu.querySelector('#yla-translate-status')) {
-                customMenu.querySelector('#yla-translate-status').textContent = translate ? 'ON' : 'OFF';
-            }
+            updateTranslateStatus();
             if (customMenu.querySelector('#yla-divider-status')) {
                 customMenu.querySelector('#yla-divider-status').textContent = dividerEnabled ? 'ON' : 'OFF';
             }
@@ -1455,12 +1794,16 @@
         let translateStatus = view.document.createElement('span')
         translateStatus.setAttribute('id', 'yla-translate-status')
         translateStatus.className = 'yla-status-indicator'
-        translateStatus.textContent = translate ? 'ON' : 'OFF'
+        translateStatus.textContent = translatorStatus || (translate ? 'ON' : 'OFF')
         translateItem.appendChild(translateLabel)
         translateItem.appendChild(translateStatus)
         translateItem.addEventListener('click', function(ev) {
-            translate = !translate
-            translateItem.querySelector('#yla-translate-status').textContent = translate ? 'ON' : 'OFF'
+            if (translate) {
+                disableTranslation()
+            } else {
+                enableTranslation()
+            }
+            updateTranslateStatus()
             if (translate) {
                 let chat = view.document.querySelector('#items.style-scope.yt-live-chat-item-list-renderer')
                 if (chat) {
@@ -1651,9 +1994,7 @@
         if (customMenu.querySelector('#yla-seen-status')) {
             customMenu.querySelector('#yla-seen-status').textContent = running ? 'ON' : 'OFF'
         }
-        if (customMenu.querySelector('#yla-translate-status')) {
-            customMenu.querySelector('#yla-translate-status').textContent = translate ? 'ON' : 'OFF'
-        }
+        updateTranslateStatus()
         if (customMenu.querySelector('#yla-divider-status')) {
             customMenu.querySelector('#yla-divider-status').textContent = dividerEnabled ? 'ON' : 'OFF'
         }
@@ -1757,12 +2098,10 @@
                 menuButton.setAttribute('location', view.iframe ? 'iframe' : 'popup')
 
                 let button = view.document.createElement('button')
-                button.className = 'yt-spec-button-shape-next yt-spec-button-shape-next--mono yt-spec-button-shape-next--size-m yt-spec-button-shape-next--text'
                 button.setAttribute('aria-label', 'YLA Options')
                 button.setAttribute('type', 'button')
 
                 let buttonTextWrapper = view.document.createElement('span')
-                buttonTextWrapper.className = 'yt-spec-button-shape-next__button-text-content'
 
                 let buttonText = view.document.createElement('span')
                 buttonText.textContent = 'YLA'
